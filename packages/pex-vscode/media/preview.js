@@ -49,6 +49,9 @@
     if (!svg) return;
     normalizeSvg(svg);
     blockEl.dataset.pumlexDecorated = '1';
+    // Ctrl/⌘ + wheel (or pinch) zooms the diagram; plain wheel keeps
+    // scrolling the preview.
+    if (typeof PexInline !== 'undefined' && PexInline.enableZoom) PexInline.enableZoom(blockEl);
 
     const blockIndex = parseInt(blockEl.dataset.blockIndex || '0', 10);
     const initialSource = decodeURIComponent(blockEl.dataset.blockSourceEncoded || '');
