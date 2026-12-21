@@ -148,6 +148,10 @@
       padding: 2px 8px; pointer-events: none; z-index: 6;
     }
     .pex-zoom-viewport { overflow: auto; resize: vertical; }
+    :not(.pex-inline-host) > .pex-zoom-viewport.pex-pannable,
+    .pex-space-pan .pex-pannable, .pex-space-pan.pex-pannable,
+    .pex-space-pan .pex-pannable *, .pex-space-pan.pex-pannable * { cursor: grab !important; }
+    .pex-panning, .pex-panning * { cursor: grabbing !important; user-select: none !important; }
     .pex-zoom-badge {
       position: absolute; bottom: 8px; left: 8px; z-index: 6;
       font: 11px system-ui, sans-serif; color: #374151;
@@ -2021,6 +2025,13 @@
   //   scroller   — element that already scrolls (overflow:auto) around the svg.
   //   badgeHost  — where the "150% ⟲" reset badge goes (default: container).
   //   min / max  — zoom bounds relative to the initial fit (default 0.2 / 8).
+  //
+  // Drag-to-pan, whenever the viewport actually has something to scroll:
+  //   view mode  — left-button drag anywhere on the diagram
+  //   edit mode  — (container has .pex-inline-host, i.e. PexInline.activate is
+  //                live; left drag there moves nodes / draws a marquee)
+  //                middle-button drag, or Space + left drag
+  // A press without movement (< 4px) is left alone, so clicks still work.
   // Returns { reset(), destroy(), getZoom() }.
   function enableZoom(container, opts) {
     if (!container) throw new Error('PexInline.enableZoom: container required');
@@ -2068,6 +2079,7 @@
         wrapper = null;
       }
       if (badge) { badge.remove(); badge = null; }
+      if (opts.scroller) opts.scroller.classList.remove('pex-pannable');
       scale = null; baseScale = null;
     }
     function track(el) {
@@ -2094,7 +2106,7 @@
         badge = doc.createElement('button');
         badge.type = 'button';
         badge.className = 'pex-zoom-badge';
-        badge.title = '클릭: 원래 크기로 (' + (requireModifier ? 'Ctrl/⌘ + ' : '') + '휠: 확대/축소)';
+        badge.title = '클릭: 원래 크기로 (' + (requireModifier ? 'Ctrl/⌘ + ' : '') + '휠: 확대/축소, 드래그: 이동 — 편집 중엔 가운데 버튼 / Space + 드래그)';
         badge.addEventListener('pointerdown', (e) => e.stopPropagation());
         badge.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); reset(); });
         badgeHost.appendChild(badge);
@@ -2132,14 +2144,122 @@
       sc.scrollLeft += (r1.left + fx * k) - e.clientX;
       sc.scrollTop += (r1.top + fy * k) - e.clientY;
       updateBadge();
+      refreshPannable();
     }
     function reset() { release(); svg = null; }
 
+    // ---- Drag-to-pan --------------------------------------------------------
+    const PAN_THRESHOLD = 4;
+    let pan = null;
+    let spaceDown = false;
+    let hovering = false;
+    function activeScroller() {
+      const sc = opts.scroller || wrapper;
+      if (!sc || !sc.isConnected) return null;
+      if (sc.scrollWidth <= sc.clientWidth + 1 && sc.scrollHeight <= sc.clientHeight + 1) return null;
+      return sc;
+    }
+    function refreshPannable() {
+      const sc = opts.scroller || wrapper;
+      if (sc) sc.classList.toggle('pex-pannable', !!activeScroller());
+    }
+    function isEditing() { return container.classList.contains('pex-inline-host'); }
+    function onPointerDown(e) {
+      if (pan) return;
+      const editing = isEditing();
+      const middle = e.button === 1;
+      const left = e.button === 0 && (!editing || spaceDown);
+      if (!middle && !left) return;
+      const t = e.target;
+      if (t && t.closest && t.closest('a, button, input, textarea, select, .pex-edge-toolbar, .pex-zoom-badge')) return;
+      const sc = activeScroller();
+      if (!sc || !sc.contains(t)) return;
+      // In edit mode (middle / Space+drag) we own the gesture outright: stop
+      // it in the capture phase so the editor never starts a node drag or
+      // marquee. In view mode a plain left press may still turn into a click,
+      // so only claim it once it moves past the threshold.
+      const own = middle || editing;
+      if (own) { e.preventDefault(); e.stopPropagation(); }
+      pan = { id: e.pointerId, x: e.clientX, y: e.clientY, sl: sc.scrollLeft, st: sc.scrollTop, sc, moved: own };
+      if (own) sc.classList.add('pex-panning');
+      doc.addEventListener('pointermove', onPanMove, true);
+      doc.addEventListener('pointerup', onPanEnd, true);
+      doc.addEventListener('pointercancel', onPanEnd, true);
+    }
+    // Middle button: suppress autoscroll. Left in view mode: suppress text
+    // selection so the drag reads as a pan, not a highlight.
+    function onMouseDown(e) { if (pan) e.preventDefault(); }
+    function onPanMove(e) {
+      if (!pan || e.pointerId !== pan.id) return;
+      const dx = e.clientX - pan.x, dy = e.clientY - pan.y;
+      if (!pan.moved) {
+        if (Math.abs(dx) < PAN_THRESHOLD && Math.abs(dy) < PAN_THRESHOLD) return;
+        pan.moved = true;
+        pan.sc.classList.add('pex-panning');
+      }
+      e.preventDefault();
+      pan.sc.scrollLeft = pan.sl - dx;
+      pan.sc.scrollTop = pan.st - dy;
+    }
+    function onPanEnd(e) {
+      if (!pan || e.pointerId !== pan.id) return;
+      const moved = pan.moved;
+      pan.sc.classList.remove('pex-panning');
+      pan = null;
+      doc.removeEventListener('pointermove', onPanMove, true);
+      doc.removeEventListener('pointerup', onPanEnd, true);
+      doc.removeEventListener('pointercancel', onPanEnd, true);
+      if (moved) {
+        // Swallow the click that follows a pan so it doesn't select / toggle.
+        const swallow = (ev) => { ev.preventDefault(); ev.stopPropagation(); };
+        win.addEventListener('click', swallow, { capture: true, once: true });
+        win.setTimeout(() => win.removeEventListener('click', swallow, true), 0);
+      }
+    }
+    function onAuxClick(e) { if (e.button === 1 && activeScroller()) e.preventDefault(); }
+    function isTyping() {
+      const a = doc.activeElement;
+      return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+    }
+    function onKeyDown(e) {
+      if (e.code !== 'Space' && e.key !== ' ') return;
+      if (!hovering || isTyping() || !isEditing() || !activeScroller()) return;
+      e.preventDefault(); // don't scroll the page while holding Space to pan
+      if (!spaceDown) { spaceDown = true; container.classList.add('pex-space-pan'); }
+    }
+    function onKeyUp(e) {
+      if (e.code !== 'Space' && e.key !== ' ') return;
+      spaceDown = false;
+      container.classList.remove('pex-space-pan');
+    }
+    function onEnter() { hovering = true; refreshPannable(); }
+    function onLeave() { hovering = false; }
+    function onBlur() { onKeyUp({ code: 'Space' }); }
+
     container.addEventListener('wheel', onWheel, { passive: false });
+    container.addEventListener('pointerdown', onPointerDown, true);
+    container.addEventListener('mousedown', onMouseDown, true);
+    container.addEventListener('auxclick', onAuxClick, true);
+    container.addEventListener('pointerenter', onEnter);
+    container.addEventListener('pointerleave', onLeave);
+    doc.addEventListener('keydown', onKeyDown, true);
+    doc.addEventListener('keyup', onKeyUp, true);
+    win.addEventListener('blur', onBlur);
     return {
       reset,
       getZoom() { return scale == null ? 1 : scale / baseScale; },
-      destroy() { container.removeEventListener('wheel', onWheel); reset(); },
+      destroy() {
+        container.removeEventListener('wheel', onWheel);
+        container.removeEventListener('pointerdown', onPointerDown, true);
+        container.removeEventListener('mousedown', onMouseDown, true);
+        container.removeEventListener('auxclick', onAuxClick, true);
+        container.removeEventListener('pointerenter', onEnter);
+        container.removeEventListener('pointerleave', onLeave);
+        doc.removeEventListener('keydown', onKeyDown, true);
+        doc.removeEventListener('keyup', onKeyUp, true);
+        win.removeEventListener('blur', onBlur);
+        reset();
+      },
     };
   }
 
