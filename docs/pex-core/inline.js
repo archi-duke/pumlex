@@ -45,6 +45,16 @@
     .pex-inline-host g.pex-selected > path {
       stroke: #ef4444 !important; stroke-width: 2.5 !important;
     }
+    /* Containers are often fill="none"; make the whole interior grabbable. */
+    .pex-inline-host g.cluster { cursor: grab; }
+    .pex-inline-host g.cluster > rect,
+    .pex-inline-host g.cluster > polygon,
+    .pex-inline-host g.cluster > path { pointer-events: all; }
+    .pex-inline-host g.cluster:hover > rect,
+    .pex-inline-host g.cluster:hover > polygon,
+    .pex-inline-host g.cluster:hover > path {
+      stroke: #2563eb !important;
+    }
     .pex-inline-host g.link { cursor: pointer; }
     .pex-inline-host g.link.pex-edge-selected > path {
       stroke: #2563eb !important; stroke-width: 2.5 !important;
@@ -54,6 +64,18 @@
       cursor: grabbing;
       fill: #2563eb !important;
       font-weight: bold;
+    }
+    .pex-inline-host text.pex-selectable { cursor: pointer; }
+    .pex-inline-host text.pex-text-selected {
+      fill: #ef4444 !important;
+      font-weight: bold;
+    }
+    .pex-marquee {
+      fill: rgba(37, 99, 235, 0.08);
+      stroke: #2563eb;
+      stroke-width: 1;
+      stroke-dasharray: 4 3;
+      pointer-events: none;
     }
     /* Sequence diagram — participant columns are draggable horizontally.
        Lifeline / head / tail share the same x and translate together. */
@@ -125,6 +147,18 @@
       background: #fef3c7; border: 1px solid #fde68a; border-radius: 12px;
       padding: 2px 8px; pointer-events: none; z-index: 6;
     }
+    .pex-zoom-viewport { overflow: auto; resize: vertical; }
+    :not(.pex-inline-host) > .pex-zoom-viewport.pex-pannable,
+    .pex-space-pan .pex-pannable, .pex-space-pan.pex-pannable,
+    .pex-space-pan .pex-pannable *, .pex-space-pan.pex-pannable * { cursor: grab !important; }
+    .pex-panning, .pex-panning * { cursor: grabbing !important; user-select: none !important; }
+    .pex-zoom-badge {
+      position: absolute; bottom: 8px; left: 8px; z-index: 6;
+      font: 11px system-ui, sans-serif; color: #374151;
+      background: rgba(255,255,255,0.92); border: 1px solid #d0d7de;
+      border-radius: 12px; padding: 2px 8px; cursor: pointer; user-select: none;
+    }
+    .pex-zoom-badge:hover { background: #f3f4f6; }
   `;
   function ensureStylesInjected(doc) {
     if (doc.getElementById(STYLE_ID)) return;
@@ -163,6 +197,35 @@
     return pt.matrixTransform(svg.getScreenCTM().inverse());
   }
 
+  // Fit an SVG's viewBox tightly around its rendered content using the browser's
+  // real getBBox (+ uniform padding). Static-display counterpart to the editor's
+  // internal adjustViewBox: hosts that show a server-rendered SVG (web PexBlock,
+  // VS Code preview) call this so their framing matches what the inline editor
+  // shows. The server's /render-with-layout computes its viewBox from a
+  // server-side getBBox *approximation* and lands slightly off — laid-out
+  // diagrams then look shifted/cropped after save. Re-fitting in the browser
+  // (exact getBBox) removes that divergence. No-op if getBBox is unavailable
+  // (detached/hidden) or the content is empty. Returns true if it adjusted.
+  function fitViewBox(svg, opts) {
+    if (!svg || typeof svg.getBBox !== 'function') return false;
+    const pad = (opts && typeof opts.pad === 'number') ? opts.pad : 10;
+    let bbox;
+    try { bbox = svg.getBBox(); } catch (_) { return false; }
+    if (!bbox || bbox.width <= 0 || bbox.height <= 0) return false;
+    const xMin = bbox.x - pad, yMin = bbox.y - pad;
+    const nw = bbox.width + pad * 2, nh = bbox.height + pad * 2;
+    svg.setAttribute('viewBox', `${xMin} ${yMin} ${nw} ${nh}`);
+    svg.setAttribute('width', `${nw}px`);
+    svg.setAttribute('height', `${nh}px`);
+    const style = (svg.getAttribute('style') || '')
+      .replace(/width\s*:[^;]+;?/g, '')
+      .replace(/height\s*:[^;]+;?/g, '');
+    if (style.trim()) svg.setAttribute('style', style); else svg.removeAttribute('style');
+    const par = svg.getAttribute('preserveAspectRatio');
+    if (!par || par === 'none') svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    return true;
+  }
+
   // ---- The actual activation logic ----------------------------------------
   function activate(container, opts) {
     if (!container) throw new Error('PexInline.activate: container required');
@@ -197,17 +260,22 @@
     const state = {
       layout: normalizeLayout(opts.layout || metaLayout || null),
       dirty: false,
-      // Multi-select: selectedSet holds all currently-selected entities.
-      // `selected` mirrors the most-recently-added member (used as the
-      // primary anchor for drags and the legacy single-select callsites).
+      // Unified multi-select: selectedSet holds any selectable element —
+      // g.entity (node), g.link (edge), or <text> (label/title). `selected`
+      // mirrors the most-recently-added member (used as the primary anchor
+      // for drags and as the focus for single-target UI like the edge
+      // toolbar / curve handles, which only show when the selection is
+      // exactly one edge — see singleSelectedEdge()).
       selected: null,
       selectedSet: new Set(),
-      selectedEdge: null,
       dragging: null,
       draggingHandle: null,
       draggingText: null,
       // Sequence-only: in-progress participant column drag.
       draggingParticipant: null,
+      // Marquee (rubber-band) drag state. Set on background pointerdown,
+      // cleared on pointerup. While non-null, pointermove updates the rect.
+      marquee: null,
       // user-applied offset for the floating edge toolbar (per selection,
       // resets when a different edge is selected so each selection starts
       // from the auto-positioned spot near the path midpoint)
@@ -486,36 +554,17 @@
         });
       }
 
-      // Sequence-flavoured viewBox adjust: extend bounds to enclose every
-      // translated participant element. (The generic adjustViewBox iterates
-      // g.entity which doesn't exist here.)
+      // Sequence viewBox adjust: take the live SVG bbox so column drags
+      // shrink AND grow the canvas. Identical to the generic path; kept
+      // separate only because this branch runs before the generic helpers
+      // are defined.
       function adjustViewBoxSequence() {
-        let orig = svg.getAttribute('data-pex-original-viewbox');
-        if (!orig) {
-          orig = svg.getAttribute('viewBox') || '';
-          svg.setAttribute('data-pex-original-viewbox', orig);
-        }
-        const vb = orig.split(/\s+/).map(Number);
-        if (vb.length !== 4) return;
-        const [x, y, w, h] = vb;
-        let xMin = x, yMin = y, xMax = x + w, yMax = y + h;
-        partsByQname.forEach((p) => {
-          if (!p.currentDx) return;
-          [p.lifelineG, p.headG, p.tailG, ...p.activationRects].forEach((g) => {
-            if (!g) return;
-            let b;
-            try { b = g.getBBox(); } catch { return; }
-            if (!b || b.width <= 0 || b.height <= 0) return;
-            const ex = b.x + p.currentDx;
-            if (ex < xMin) xMin = ex;
-            if (b.y < yMin) yMin = b.y;
-            if (ex + b.width > xMax) xMax = ex + b.width;
-            if (b.y + b.height > yMax) yMax = b.y + b.height;
-          });
-        });
-        const pad = 8;
-        xMin -= pad; yMin -= pad; xMax += pad; yMax += pad;
-        const nw = xMax - xMin, nh = yMax - yMin;
+        let bbox;
+        try { bbox = svg.getBBox(); } catch { bbox = null; }
+        if (!bbox || bbox.width <= 0 || bbox.height <= 0) return;
+        const pad = 10;
+        const xMin = bbox.x - pad, yMin = bbox.y - pad;
+        const nw = bbox.width + pad * 2, nh = bbox.height + pad * 2;
         svg.setAttribute('viewBox', `${xMin} ${yMin} ${nw} ${nh}`);
         svg.setAttribute('width', `${nw}px`);
         svg.setAttribute('height', `${nh}px`);
@@ -682,38 +731,71 @@
     // Everything below here is the original g.entity / g.link wiring used by
     // every diagram type that isn't intercepted above.
 
-    // ---- ViewBox bookkeeping -----------------------------------------------
-    function adjustViewBox() {
-      let orig = svg.getAttribute('data-pex-original-viewbox');
-      if (!orig) {
-        orig = svg.getAttribute('viewBox') || '';
-        svg.setAttribute('data-pex-original-viewbox', orig);
+    // Composite-state frames emitted as bare shapes become g.cluster here, so
+    // resizeContainers treats them like every other container. Runs before any
+    // transform is applied, so getBBox reads the natural layout.
+    if (diagramType === 'STATE') {
+      const rootG = svg.querySelector('g');
+      if (rootG) {
+        const kids = [...rootG.children];
+        const items = kids.map((el) => {
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'g') {
+            const b = el.getBBox();
+            return { qname: el.getAttribute('data-qualified-name'), box: { x: b.x, y: b.y, w: b.width, h: b.height } };
+          }
+          const attrs = {};
+          for (const attr of el.attributes) attrs[attr.name] = attr.value;
+          return { tag, attrs };
+        });
+        PexGeom.planOrphanContainers(items).forEach(({ qname, start, end }) => {
+          const wrapper = doc.createElementNS(SVG_NS, 'g');
+          wrapper.setAttribute('class', 'cluster');
+          wrapper.setAttribute('data-qualified-name', qname);
+          rootG.insertBefore(wrapper, kids[start]);
+          for (let i = start; i <= end; i++) wrapper.appendChild(kids[i]);
+        });
       }
-      const vb = orig.split(/\s+/).map(Number);
-      if (vb.length !== 4) return;
-      const [x, y, w, h] = vb;
-      // Compute the *exact* enclosing rect of the original viewBox plus
-      // every entity's post-translate bbox. The previous heuristic naively
-      // grew the viewBox by max|dx|/max|dy| which over-extended whenever
-      // the moved entity wasn't originally at the diagram's edge — leaving
-      // visible empty padding to one side after a layout edit.
-      let xMin = x, yMin = y, xMax = x + w, yMax = y + h;
-      svg.querySelectorAll('g.entity').forEach((g) => {
-        const q = entityQname(g);
-        const d = state.layout.nodes[q];
-        if (!d || (d.dx === 0 && d.dy === 0)) return;
-        let b;
-        try { b = g.getBBox(); } catch { return; }
-        if (!b) return;
-        const ex = b.x + d.dx, ey = b.y + d.dy;
-        if (ex < xMin) xMin = ex;
-        if (ey < yMin) yMin = ey;
-        if (ex + b.width > xMax) xMax = ex + b.width;
-        if (ey + b.height > yMax) yMax = ey + b.height;
-      });
-      const pad = 8;
-      xMin -= pad; yMin -= pad; xMax += pad; yMax += pad;
-      const nw = xMax - xMin, nh = yMax - yMin;
+    }
+
+    // ---- ViewBox bookkeeping -----------------------------------------------
+    // Walk the SVG and compute the union bbox of actual diagram content,
+    // skipping our overlay layers. svg.getBBox() would do this in one call
+    // but also includes the handle layer + transient marquee rect, which
+    // would jitter the viewBox during interactions. Hide those, measure,
+    // restore.
+    function computeContentBBox() {
+      const overlay = svg.querySelector('g.pex-handle-layer');
+      const marquee = state.marquee && state.marquee.rect;
+      const overlayPrev = overlay ? overlay.getAttribute('display') : null;
+      const marqueePrev = marquee ? marquee.getAttribute('display') : null;
+      if (overlay) overlay.setAttribute('display', 'none');
+      if (marquee) marquee.setAttribute('display', 'none');
+      let bbox;
+      try { bbox = svg.getBBox(); } catch { bbox = null; }
+      if (overlay) {
+        if (overlayPrev === null) overlay.removeAttribute('display');
+        else overlay.setAttribute('display', overlayPrev);
+      }
+      if (marquee) {
+        if (marqueePrev === null) marquee.removeAttribute('display');
+        else marquee.setAttribute('display', marqueePrev);
+      }
+      if (!bbox || bbox.width <= 0 || bbox.height <= 0) return null;
+      return bbox;
+    }
+
+    function adjustViewBox() {
+      // Recompute the viewBox from the live content bbox so the SVG always
+      // tracks what's actually drawn — both grows when a node is dragged
+      // outside the original bounds, AND shrinks when edits leave empty
+      // space. Excludes our transient overlays (handle layer, marquee) so
+      // they never inflate the size.
+      const bbox = computeContentBBox();
+      if (!bbox) return;
+      const pad = 10;
+      const xMin = bbox.x - pad, yMin = bbox.y - pad;
+      const nw = bbox.width + pad * 2, nh = bbox.height + pad * 2;
       svg.setAttribute('viewBox', `${xMin} ${yMin} ${nw} ${nh}`);
       // Width/height attributes act as the SVG's intrinsic size (used as the
       // fallback when the host doesn't constrain via CSS). We set them so the
@@ -739,6 +821,8 @@
 
     // ---- Edge follow geometry ----------------------------------------------
     function applyEdgeFollow() {
+      // Containers first: an edge attached to one anchors on its current frame.
+      resizeContainers();
       svg.querySelectorAll('g.link').forEach((g) => {
         g.removeAttribute('transform');
         const e1Id = g.getAttribute('data-entity-1');
@@ -751,7 +835,9 @@
         const d2 = state.layout.nodes[q2] || { dx: 0, dy: 0 };
         const eKey = `${q1}__${q2}`;
         const edgeOverride = state.layout.edges[eKey];
-        const moved = d1.dx || d1.dy || d2.dx || d2.dy;
+        const moved = d1.dx || d1.dy || d2.dx || d2.dy
+          || PexGeom.hasMovedDescendant(state.layout.nodes, q1)
+          || PexGeom.hasMovedDescendant(state.layout.nodes, q2);
         const hasOverride = !!edgeOverride;
 
         const firstPath = g.querySelector('path:not(.pex-edge-hit)');
@@ -831,7 +917,7 @@
         const newPathStart = { x: newStart.x + tipExtStart * fwd.x, y: newStart.y + tipExtStart * fwd.y };
         const newPathEnd   = { x: newEnd.x   - tipExtEnd   * fwd.x, y: newEnd.y   - tipExtEnd   * fwd.y };
 
-        const wasCurved = /[CQS]/i.test(origD);
+        const wasCurved = PexGeom.isPathCurved(origD);
         const edgeType = (edgeOverride && edgeOverride.type) || (wasCurved ? 'curve' : 'straight');
         const built = PexGeom.buildEdgePath(newPathStart, newPathEnd, {
           type: edgeType,
@@ -884,25 +970,27 @@
           t.setAttribute('y', newStart.y + tp * ndy + rotY + tdy);
         });
       });
-      resizeContainers();
       syncEdgeHitboxes();
-      if (state.selectedEdge) renderHandles();
+      if (singleSelectedEdge()) renderHandles();
     }
 
-    // PlantUML clusters (rectangle/package/node) wrap their children but
-    // don't auto-resize when a child moves. We derive the cluster's rect
-    // from the union of its children's current bboxes (with deltas), plus
-    // padding for the label band. Deepest cluster first so nested
-    // containers settle correctly.
+    // PlantUML containers wrap their children but don't auto-resize when a
+    // child moves. Two markups exist: flat g.cluster (rectangle/package/node/
+    // cloud/...) and a g.entity with its children nested inside (composite
+    // state). We re-fit each frame around the union of its children's current
+    // bboxes (with deltas). Deepest first so nested containers settle correctly.
     function resizeContainers() {
-      const clusters = [...svg.querySelectorAll('g.cluster')];
-      if (!clusters.length) return;
-      clusters.sort((a, b) => {
+      const containers = [...svg.querySelectorAll('g.cluster')];
+      svg.querySelectorAll('g.entity').forEach((g) => {
+        if (g.querySelector('g.entity')) containers.push(g);
+      });
+      if (!containers.length) return;
+      containers.sort((a, b) => {
         const ad = (a.getAttribute('data-qualified-name') || '').split('.').length;
         const bd = (b.getAttribute('data-qualified-name') || '').split('.').length;
         return bd - ad; // deepest first
       });
-      for (const cluster of clusters) resizeOneCluster(cluster);
+      for (const container of containers) resizeOneContainer(container);
     }
 
     function getEntityBBoxWithTransform(g) {
@@ -913,12 +1001,14 @@
       return { x: b.x + dx, y: b.y + dy, w: b.width, h: b.height };
     }
 
-    function resizeOneCluster(cluster) {
+    function resizeOneContainer(cluster) {
       const cqname = cluster.getAttribute('data-qualified-name');
       if (!cqname) return;
       const prefix = cqname + '.';
+      const isCluster = cluster.classList.contains('cluster');
       // Direct children only (one extra dot in qname). Both g.entity and
-      // nested g.cluster qualify so we recursively support nesting.
+      // nested g.cluster qualify so we recursively support nesting. A g.entity
+      // container only owns what is actually nested inside it.
       const children = [];
       svg.querySelectorAll('g.entity, g.cluster').forEach((g) => {
         if (g === cluster) return;
@@ -926,6 +1016,7 @@
         if (!q || !q.startsWith(prefix)) return;
         const rest = q.slice(prefix.length);
         if (rest.includes('.')) return;
+        if (!isCluster && !cluster.contains(g)) return;
         children.push(g);
       });
       if (!children.length) return;
@@ -940,59 +1031,42 @@
         if (b.y + b.h > maxY) maxY = b.y + b.h;
       }
       if (!isFinite(minX)) return;
+      const childBox = { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
 
-      const rect = cluster.querySelector('rect');
-      const text = cluster.querySelector('text');
-      // Snapshot the cluster's padding from the SVG as we first received
-      // it. Use bboxes WITH transforms applied so re-entry into edit mode
-      // works correctly: when the server has already pre-resized the
-      // cluster and pre-translated children based on the saved meta, the
-      // rect attrs and the children's translated bboxes are in the same
-      // coordinate frame — padding = (childMinX_translated) - rect.x.
-      // (If we used naked getBBox() we'd compute padLeft against the
-      // already-shifted rect.x and end up with negative or inflated
-      // padding, then expand the cluster again on each re-entry.)
+      // Snapshot the frame as we first received it, against the children's
+      // bboxes WITH transforms applied, so re-entry into edit mode works
+      // correctly: when the server has already pre-resized the frame and
+      // pre-translated children based on the saved meta, both are in the same
+      // coordinate frame. (Naked getBBox() would measure padding against the
+      // already-shifted frame and expand it again on each re-entry.)
       let orig = cluster._pexClusterOrig;
-      if (!orig && rect) {
-        const ox = parseFloat(rect.getAttribute('x'));
-        const oy = parseFloat(rect.getAttribute('y'));
-        const ow = parseFloat(rect.getAttribute('width'));
-        const oh = parseFloat(rect.getAttribute('height'));
-        let imnX = Infinity, imnY = Infinity, imxX = -Infinity, imxY = -Infinity;
-        children.forEach((c) => {
-          const b = getEntityBBoxWithTransform(c);
-          if (b.x < imnX) imnX = b.x;
-          if (b.y < imnY) imnY = b.y;
-          if (b.x + b.w > imxX) imxX = b.x + b.w;
-          if (b.y + b.h > imxY) imxY = b.y + b.h;
+      if (!orig) {
+        const own = (el) => el.closest('g') === cluster;
+        const shapeEls = [...cluster.querySelectorAll('rect, polygon, polyline, path, line, ellipse, circle')].filter(own);
+        const textEls = [...cluster.querySelectorAll('text')].filter(own);
+        const shapes = shapeEls.map((el) => {
+          const attrs = {};
+          for (const attr of el.attributes) attrs[attr.name] = attr.value;
+          return { tag: el.tagName.toLowerCase(), attrs };
         });
-        orig = {
-          padLeft:   imnX - ox,
-          padRight:  (ox + ow) - imxX,
-          padTop:    imnY - oy,
-          padBottom: (oy + oh) - imxY,
-          textOffsetY: text ? parseFloat(text.getAttribute('y')) - oy : 0,
-        };
-        cluster._pexClusterOrig = orig;
+        const texts = textEls.map((el) => ({
+          x: parseFloat(el.getAttribute('x')),
+          y: parseFloat(el.getAttribute('y')),
+          w: parseFloat(el.getAttribute('textLength')) || el.getComputedTextLength(),
+        }));
+        const snap = PexGeom.snapshotContainer(shapes, texts, childBox);
+        if (!snap) return;
+        orig = cluster._pexClusterOrig = { snap, shapeEls, textEls };
       }
-      if (!rect || !orig) return;
 
-      const newX = minX - orig.padLeft;
-      const newY = minY - orig.padTop;
-      const newW = (maxX - minX) + orig.padLeft + orig.padRight;
-      const newH = (maxY - minY) + orig.padTop + orig.padBottom;
-      rect.setAttribute('x', newX);
-      rect.setAttribute('y', newY);
-      rect.setAttribute('width', newW);
-      rect.setAttribute('height', newH);
-
-      // Keep the label centered horizontally at the same vertical offset
-      // PlantUML originally used relative to the rect's top edge.
-      if (text) {
-        const tl = parseFloat(text.getAttribute('textLength'));
-        if (isFinite(tl)) text.setAttribute('x', newX + (newW - tl) / 2);
-        text.setAttribute('y', newY + orig.textOffsetY);
-      }
+      const fitted = PexGeom.fitContainer(orig.snap, childBox);
+      fitted.shapes.forEach((attrs, i) => {
+        for (const [k, v] of Object.entries(attrs)) orig.shapeEls[i].setAttribute(k, v);
+      });
+      fitted.labels.forEach((pos, i) => {
+        orig.textEls[i].setAttribute('x', pos.x);
+        orig.textEls[i].setAttribute('y', pos.y);
+      });
     }
 
     // Each g.link's first <path> has fill="none" so only the visible stroke
@@ -1023,69 +1097,93 @@
     }
 
     // ---- Selection + handle layer ------------------------------------------
-    // selectNode / selectEdge are mutually exclusive: selecting a node clears
-    // any selected edge (and vice versa).
+    // Unified selection model: nodes, edges, and text labels live in one
+    // selectedSet. Single-target UI (edge toolbar, curve handles) is shown
+    // only when the selection is exactly one edge — singleSelectedEdge().
     //
-    // selectNode signatures:
-    //   selectNode(null)              clear all node selection
-    //   selectNode(g)                 replace selection with [g]
-    //   selectNode(g, { toggle })     toggle g in selection (Shift+click)
-    function selectNode(g, opts) {
+    // select signatures:
+    //   select(null)                 clear all
+    //   select(el)                   replace selection with [el]
+    //   select(el, { toggle: true }) toggle el (Shift+click)
+    //   select(el, { add: true })    add without removing others (marquee)
+    function selKind(el) {
+      if (!el || !el.classList) return null;
+      if (el.classList.contains('entity')) return 'node';
+      if (el.classList.contains('link')) return 'edge';
+      if (el.tagName && el.tagName.toLowerCase() === 'text') return 'text';
+      return null;
+    }
+    function selClass(kind) {
+      return kind === 'node' ? 'pex-selected'
+           : kind === 'edge' ? 'pex-edge-selected'
+           : kind === 'text' ? 'pex-text-selected'
+           : null;
+    }
+    function singleSelectedEdge() {
+      if (state.selectedSet.size !== 1) return null;
+      const el = state.selected;
+      return selKind(el) === 'edge' ? el : null;
+    }
+    function removeSelectionClass(el) {
+      const c = selClass(selKind(el));
+      if (c) el.classList.remove(c);
+    }
+    function addSelectionClass(el) {
+      const c = selClass(selKind(el));
+      if (c) el.classList.add(c);
+    }
+    function select(el, opts) {
       opts = opts || {};
-      if (g === null) {
-        clearNodeSelection();
+      const prevEdge = singleSelectedEdge();
+      if (el === null) {
+        for (const prev of state.selectedSet) removeSelectionClass(prev);
+        state.selectedSet.clear();
+        state.selected = null;
+        refreshEdgeUI(prevEdge);
         return;
       }
+      if (!selKind(el)) return;
       if (opts.toggle) {
-        if (state.selectedSet.has(g)) {
-          state.selectedSet.delete(g);
-          g.classList.remove('pex-selected');
-          if (state.selected === g) {
-            // pick another member as new primary, or null if empty
-            const next = state.selectedSet.values().next().value || null;
-            state.selected = next || null;
+        if (state.selectedSet.has(el)) {
+          state.selectedSet.delete(el);
+          removeSelectionClass(el);
+          if (state.selected === el) {
+            state.selected = state.selectedSet.values().next().value || null;
           }
         } else {
-          state.selectedSet.add(g);
-          g.classList.add('pex-selected');
-          state.selected = g;
-          if (state.selectedEdge) clearEdgeSelection();
+          state.selectedSet.add(el);
+          addSelectionClass(el);
+          state.selected = el;
         }
-        return;
+      } else if (opts.add) {
+        if (!state.selectedSet.has(el)) {
+          state.selectedSet.add(el);
+          addSelectionClass(el);
+        }
+        state.selected = el;
+      } else {
+        for (const prev of state.selectedSet) {
+          if (prev !== el) removeSelectionClass(prev);
+        }
+        state.selectedSet.clear();
+        state.selectedSet.add(el);
+        addSelectionClass(el);
+        state.selected = el;
       }
-      // Plain select: replace current selection with just g
-      for (const prev of state.selectedSet) {
-        if (prev !== g) prev.classList.remove('pex-selected');
-      }
-      state.selectedSet.clear();
-      state.selectedSet.add(g);
-      state.selected = g;
-      g.classList.add('pex-selected');
-      if (state.selectedEdge) clearEdgeSelection();
+      refreshEdgeUI(prevEdge);
     }
-    function clearNodeSelection() {
-      for (const el of state.selectedSet) el.classList.remove('pex-selected');
-      state.selectedSet.clear();
-      state.selected = null;
-    }
-    function clearEdgeSelection() {
-      if (state.selectedEdge) state.selectedEdge.classList.remove('pex-edge-selected');
-      state.selectedEdge = null;
-      hideEdgeToolbar();
-      clearHandles();
-    }
-    function selectEdge(g) {
-      const sameEdge = state.selectedEdge === g;
-      if (state.selectedEdge && !sameEdge) state.selectedEdge.classList.remove('pex-edge-selected');
-      state.selectedEdge = g;
-      if (g) {
-        if (!sameEdge) state.toolbarOffset = { dx: 0, dy: 0 };
-        g.classList.add('pex-edge-selected');
-        if (state.selectedSet.size) clearNodeSelection();
-        const eKey = edgeKeyForLink(svg, g);
+    // Update edge-only UI (toolbar, handles, layout.edges auto-create)
+    // whenever the single-edge focus changes. `prevEdge` is the edge that
+    // had the focus before the mutation (for toolbar-offset reset detection).
+    function refreshEdgeUI(prevEdge) {
+      const cur = singleSelectedEdge();
+      if (cur) {
+        if (cur !== prevEdge) state.toolbarOffset = { dx: 0, dy: 0 };
+        const eKey = edgeKeyForLink(svg, cur);
         if (eKey && !state.layout.edges[eKey]) {
-          const pathD = g.querySelector('path:not(.pex-edge-hit)').getAttribute('data-pex-orig-d') || g.querySelector('path:not(.pex-edge-hit)').getAttribute('d') || '';
-          const wasCurved = /[CQS]/i.test(pathD);
+          const pathEl = cur.querySelector('path:not(.pex-edge-hit)');
+          const pathD = pathEl ? (pathEl.getAttribute('data-pex-orig-d') || pathEl.getAttribute('d') || '') : '';
+          const wasCurved = PexGeom.isPathCurved(pathD);
           state.layout.edges[eKey] = { type: wasCurved ? 'curve' : 'straight' };
         }
         applyEdgeFollow();
@@ -1123,7 +1221,7 @@
     }
     function renderHandles() {
       const layer = ensureHandleLayer();
-      const eg = state.selectedEdge;
+      const eg = singleSelectedEdge();
       if (!eg || !eg._pexBuilt) { layer.innerHTML = ''; return; }
       const built = eg._pexBuilt;
       const ensure = (selector, factory) => {
@@ -1233,15 +1331,15 @@
     });
 
     function showEdgeToolbar() {
-      const eg = state.selectedEdge;
+      const eg = singleSelectedEdge();
       if (!eg) { hideEdgeToolbar(); return; }
       const eKey = edgeKeyForLink(svg, eg);
       const ov = state.layout.edges[eKey];
-      const wasCurved = /[CQS]/i.test(eg.querySelector('path:not(.pex-edge-hit)').getAttribute('data-pex-orig-d') || '');
+      const wasCurved = PexGeom.isPathCurved(eg.querySelector('path:not(.pex-edge-hit)').getAttribute('data-pex-orig-d') || '');
       const curType = (ov && ov.type) || (wasCurved ? 'curve' : 'straight');
       tb.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.type === curType));
       // applyEdgeFollow may have just mutated the path's `d` attribute
-      // (selectEdge → applyEdgeFollow → setAttribute → showEdgeToolbar all
+      // (select(edge) → refreshEdgeUI → applyEdgeFollow → showEdgeToolbar all
       // run synchronously in one click handler). In some webview
       // environments getBBox / getScreenCTM / getBoundingClientRect can
       // still report the *previous* layout for one frame, which positions
@@ -1271,7 +1369,7 @@
     }
     function hideEdgeToolbar() { tb.classList.remove('shown'); }
     function setEdgeType(type) {
-      const eg = state.selectedEdge;
+      const eg = singleSelectedEdge();
       if (!eg) return;
       const eKey = edgeKeyForLink(svg, eg);
       if (!eKey) return;
@@ -1293,31 +1391,84 @@
       //  - g not in selection + Shift held → add g, then group drag
       //  - g not in selection + no Shift → replace selection with g, single drag
       if (!state.selectedSet.has(g)) {
-        selectNode(g, { toggle: !!e.shiftKey });
+        select(g, { toggle: !!e.shiftKey });
       }
-      const pt = clientToSvg(e, svg);
-      // Snapshot each member's start delta so the group moves rigidly.
+      // Snapshot each NODE member's start delta so the group moves rigidly.
+      // Edges/text in the unified selection are not draggable here — they
+      // remain in selection but stay put while the user drags nodes.
       const members = [];
       for (const el of state.selectedSet) {
+        if (selKind(el) !== 'node') continue;
+        // A child of a selected composite already moves with its parent's
+        // transform; translating it as well would double the offset.
+        if (el.parentElement && el.parentElement.closest('g.entity.pex-selected')) continue;
         const q = entityQname(el);
         const existing = state.layout.nodes[q] || { dx: 0, dy: 0 };
         members.push({ g: el, q, originDx: existing.dx, originDy: existing.dy });
       }
       state.dragging = {
         primary: g,
+        listenTarget: g,
         members,
-        startX: pt.x, startY: pt.y,
+        ...dragOrigin(e),
       };
       g.setPointerCapture(e.pointerId);
       g.addEventListener('pointermove', onDrag);
       g.addEventListener('pointerup', endDrag);
       g.addEventListener('pointercancel', endDrag);
     }
+    // Dragging a container moves its children; the frame then follows through
+    // resizeContainers, and the layout stays child deltas only (no new schema).
+    // Nested entities are skipped because their parent's transform carries them.
+    // Capture waits for real movement so a plain click still selects a label.
+    function startContainerDrag(e, cluster) {
+      if (e.button !== 0 || e.shiftKey) return; // Shift falls through to marquee
+      const q = cluster.getAttribute('data-qualified-name');
+      if (!q) return;
+      const members = [];
+      svg.querySelectorAll('g.entity').forEach((g) => {
+        const cq = entityQname(g);
+        if (!cq || !cq.startsWith(q + '.')) return;
+        if (g.parentElement.closest('g.entity')) return;
+        const existing = state.layout.nodes[cq] || { dx: 0, dy: 0 };
+        members.push({ g, q: cq, originDx: existing.dx, originDy: existing.dy });
+      });
+      if (!members.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      select(null);
+      // Listen on the document: before capture, a fast first move can already
+      // land outside the frame.
+      state.dragging = {
+        primary: cluster,
+        listenTarget: doc,
+        members,
+        ...dragOrigin(e),
+        isContainer: true,
+        moved: false,
+        pointerId: e.pointerId,
+      };
+      doc.addEventListener('pointermove', onDrag);
+      doc.addEventListener('pointerup', endDrag);
+      doc.addEventListener('pointercancel', endDrag);
+    }
+    // adjustViewBox refits during a drag, so converting the pointer through the
+    // live CTM feeds each refit back into the offset and the element runs away.
+    // Measure from the screen delta with the scale frozen at drag start instead.
+    function dragOrigin(e) {
+      const ctm = svg.getScreenCTM();
+      return { startClientX: e.clientX, startClientY: e.clientY, scaleX: ctm.a || 1, scaleY: ctm.d || 1 };
+    }
     function onDrag(e) {
       const d = state.dragging;
       if (!d) return;
-      const pt = clientToSvg(e, svg);
-      const ox = pt.x - d.startX, oy = pt.y - d.startY;
+      const ox = (e.clientX - d.startClientX) / d.scaleX;
+      const oy = (e.clientY - d.startClientY) / d.scaleY;
+      if (d.isContainer && !d.moved) {
+        if (Math.abs(ox) < TEXT_DRAG_THRESHOLD && Math.abs(oy) < TEXT_DRAG_THRESHOLD) return;
+        d.moved = true;
+        try { d.primary.setPointerCapture(d.pointerId); } catch {}
+      }
       for (const m of d.members) {
         const dx = Math.round(m.originDx + ox);
         const dy = Math.round(m.originDy + oy);
@@ -1330,16 +1481,17 @@
     function endDrag(e) {
       const d = state.dragging;
       if (!d) return;
-      d.primary.removeEventListener('pointermove', onDrag);
-      d.primary.removeEventListener('pointerup', endDrag);
-      d.primary.removeEventListener('pointercancel', endDrag);
+      d.listenTarget.removeEventListener('pointermove', onDrag);
+      d.listenTarget.removeEventListener('pointerup', endDrag);
+      d.listenTarget.removeEventListener('pointercancel', endDrag);
       try { d.primary.releasePointerCapture(e.pointerId); } catch {}
       state.dragging = null;
+      if (d.isContainer && !d.moved) return; // plain click: nothing changed
       fire();
     }
     function startHandleDrag(e, which) {
       e.stopPropagation(); e.preventDefault();
-      const eg = state.selectedEdge;
+      const eg = singleSelectedEdge();
       if (!eg) return;
       const eKey = edgeKeyForLink(svg, eg);
       if (!eKey) return;
@@ -1353,7 +1505,7 @@
     function onHandleDrag(e) {
       const h = state.draggingHandle;
       if (!h) return;
-      const eg = state.selectedEdge;
+      const eg = singleSelectedEdge();
       if (!eg || !eg._pexBuilt) return;
       const pt = clientToSvg(e, svg);
       const built = eg._pexBuilt;
@@ -1392,67 +1544,224 @@
       fire();
     }
 
-    // ---- Per-text drag (Ctrl/Cmd + drag on edge labels) -------------------
+    // ---- Per-text drag-or-select (edge labels) ----------------------------
     // Lets the user move auxiliary text on an edge — multiplicity ("0..*"),
     // qualifiers, role names — independently of the line. The offset rides
     // *on top of* the auto-projection in applyEdgeFollow, so the label still
     // follows the line as nodes move while the user's fine-tune is preserved.
+    //
+    // Pointerdown opens a "maybe drag" state; the first pointermove past a
+    // 2px threshold commits to a real drag, otherwise the gesture falls
+    // through to the click handler which selects the label. Holding Shift
+    // skips drag entirely so Shift+click can extend a multi-selection
+    // without any movement.
+    const TEXT_DRAG_THRESHOLD = 2;
     function ensureEdgeOverrideFor(linkG, eKey) {
       let ov = state.layout.edges[eKey];
       if (ov) return ov;
       const pathEl = linkG.querySelector('path:not(.pex-edge-hit)');
       const pathD = pathEl ? (pathEl.getAttribute('data-pex-orig-d') || pathEl.getAttribute('d') || '') : '';
-      const wasCurved = /[CQS]/i.test(pathD);
+      const wasCurved = PexGeom.isPathCurved(pathD);
       ov = state.layout.edges[eKey] = { type: wasCurved ? 'curve' : 'straight' };
       return ov;
     }
     function startTextDrag(e, linkG, textEl, idx) {
-      const eKey = edgeKeyForLink(svg, linkG);
-      if (!eKey) return;
-      const ov = ensureEdgeOverrideFor(linkG, eKey);
-      ov.texts = ov.texts || {};
-      const existing = ov.texts[idx] || { dx: 0, dy: 0 };
-      const pt = clientToSvg(e, svg);
-      textEl.classList.add('pex-text-dragging');
+      const startPt = clientToSvg(e, svg);
       try { textEl.setPointerCapture(e.pointerId); } catch {}
       state.draggingText = {
-        textEl, idx, eKey,
-        startX: pt.x, startY: pt.y,
-        originDx: existing.dx, originDy: existing.dy,
+        textEl, idx, linkG,
+        startX: startPt.x, startY: startPt.y,
+        originDx: 0, originDy: 0,
+        committed: false, // true once threshold is exceeded
+        eKey: null,
+        pointerId: e.pointerId,
       };
       textEl.addEventListener('pointermove', onTextDrag);
       textEl.addEventListener('pointerup', endTextDrag);
       textEl.addEventListener('pointercancel', endTextDrag);
     }
+    function commitTextDrag(d) {
+      const eKey = edgeKeyForLink(svg, d.linkG);
+      if (!eKey) return false;
+      const ov = ensureEdgeOverrideFor(d.linkG, eKey);
+      ov.texts = ov.texts || {};
+      const existing = ov.texts[d.idx] || { dx: 0, dy: 0 };
+      d.eKey = eKey;
+      d.originDx = existing.dx;
+      d.originDy = existing.dy;
+      d.committed = true;
+      d.textEl.classList.add('pex-text-dragging');
+      return true;
+    }
     function onTextDrag(e) {
       const d = state.draggingText;
       if (!d) return;
       const pt = clientToSvg(e, svg);
-      const dx = Math.round(d.originDx + (pt.x - d.startX));
-      const dy = Math.round(d.originDy + (pt.y - d.startY));
+      const offX = pt.x - d.startX, offY = pt.y - d.startY;
+      if (!d.committed) {
+        if (Math.abs(offX) < TEXT_DRAG_THRESHOLD && Math.abs(offY) < TEXT_DRAG_THRESHOLD) return;
+        if (!commitTextDrag(d)) return;
+      }
       const ov = state.layout.edges[d.eKey];
       if (!ov) return;  // edge gone (e.g. SVG re-rendered) — abort
       ov.texts = ov.texts || {};
-      ov.texts[d.idx] = { dx, dy };
+      ov.texts[d.idx] = {
+        dx: Math.round(d.originDx + offX),
+        dy: Math.round(d.originDy + offY),
+      };
       applyEdgeFollow();
     }
     function endTextDrag(e) {
       const d = state.draggingText;
       if (!d) return;
-      d.textEl.classList.remove('pex-text-dragging');
       d.textEl.removeEventListener('pointermove', onTextDrag);
       d.textEl.removeEventListener('pointerup', endTextDrag);
       d.textEl.removeEventListener('pointercancel', endTextDrag);
       try { d.textEl.releasePointerCapture(e.pointerId); } catch {}
       state.draggingText = null;
-      fire();
+      if (d.committed) {
+        d.textEl.classList.remove('pex-text-dragging');
+        adjustViewBox();
+        fire();
+        // Swallow the trailing click so it doesn't also re-select.
+        const swallow = (ev) => {
+          ev.stopPropagation();
+          d.textEl.removeEventListener('click', swallow, true);
+        };
+        d.textEl.addEventListener('click', swallow, true);
+      }
+      // !committed → no movement happened; the upcoming click will select.
     }
 
     // ---- Wire SVG ----------------------------------------------------------
     const entityHandlers = []; // { g, fn } — for cleanup
     const linkHandlers = [];
     const textHandlers = [];   // { textEl, fnDown, fnClick }
-    const onSvgClick = () => { selectNode(null); selectEdge(null); };
+    const onSvgClick = () => { select(null); };
+
+    // ---- Marquee (rubber-band) selection -----------------------------------
+    // Drag from empty SVG background to capture every selectable element
+    // whose visual bounding box intersects the marquee rect. Holding Shift
+    // adds to the existing selection instead of replacing it.
+    //
+    // The marquee rect itself is rendered in SVG units so it scales with the
+    // diagram (keeps a constant 4px-style stroke under PlantUML's units).
+    // Hit-testing uses each candidate's getBoundingClientRect() — painted
+    // screen-space coordinates — which sidesteps having to compose nested
+    // transforms for entities, edges, and lifelines that all live under
+    // different coordinate systems.
+    const MARQUEE_THRESHOLD_PX = 4; // shorter drags are treated as a click
+    function startMarquee(e) {
+      e.preventDefault();
+      const startSvg = clientToSvg(e, svg);
+      const rect = doc.createElementNS(SVG_NS, 'rect');
+      rect.setAttribute('class', 'pex-marquee');
+      rect.setAttribute('x', startSvg.x);
+      rect.setAttribute('y', startSvg.y);
+      rect.setAttribute('width', 0);
+      rect.setAttribute('height', 0);
+      svg.appendChild(rect);
+      state.marquee = {
+        startSvg,
+        startClientX: e.clientX, startClientY: e.clientY,
+        curClientX: e.clientX, curClientY: e.clientY,
+        rect,
+        additive: !!e.shiftKey,
+        moved: false,
+        pointerId: e.pointerId,
+      };
+      try { svg.setPointerCapture(e.pointerId); } catch {}
+      svg.addEventListener('pointermove', onMarqueeMove);
+      svg.addEventListener('pointerup', endMarquee);
+      svg.addEventListener('pointercancel', endMarquee);
+    }
+    function onMarqueeMove(e) {
+      const m = state.marquee;
+      if (!m) return;
+      const pt = clientToSvg(e, svg);
+      const x = Math.min(m.startSvg.x, pt.x);
+      const y = Math.min(m.startSvg.y, pt.y);
+      const w = Math.abs(pt.x - m.startSvg.x);
+      const h = Math.abs(pt.y - m.startSvg.y);
+      m.rect.setAttribute('x', x);
+      m.rect.setAttribute('y', y);
+      m.rect.setAttribute('width', w);
+      m.rect.setAttribute('height', h);
+      m.curClientX = e.clientX;
+      m.curClientY = e.clientY;
+      if (Math.abs(e.clientX - m.startClientX) > MARQUEE_THRESHOLD_PX
+       || Math.abs(e.clientY - m.startClientY) > MARQUEE_THRESHOLD_PX) {
+        m.moved = true;
+      }
+    }
+    function endMarquee(e) {
+      const m = state.marquee;
+      if (!m) return;
+      svg.removeEventListener('pointermove', onMarqueeMove);
+      svg.removeEventListener('pointerup', endMarquee);
+      svg.removeEventListener('pointercancel', endMarquee);
+      try { svg.releasePointerCapture(m.pointerId); } catch {}
+      m.rect.remove();
+      state.marquee = null;
+      if (!m.moved) {
+        // Below threshold — treat as plain background click; the bubbled
+        // 'click' event that follows will fire onSvgClick → clear selection.
+        return;
+      }
+      const left = Math.min(m.startClientX, m.curClientX);
+      const top = Math.min(m.startClientY, m.curClientY);
+      const right = Math.max(m.startClientX, m.curClientX);
+      const bottom = Math.max(m.startClientY, m.curClientY);
+      applyMarqueeSelection({ left, top, right, bottom }, m.additive);
+      // The pointerup is followed by a synthetic 'click' on the SVG that
+      // would clear the just-built selection. Eat it once at capture phase.
+      const swallow = (ev) => {
+        ev.stopPropagation();
+        svg.removeEventListener('click', swallow, true);
+      };
+      svg.addEventListener('click', swallow, true);
+    }
+    function applyMarqueeSelection(marquee, additive) {
+      if (!additive) select(null);
+      const hit = (el) => {
+        let r;
+        try { r = el.getBoundingClientRect(); } catch { return false; }
+        if (!r || (r.width === 0 && r.height === 0)) return false;
+        return !(
+          r.right < marquee.left || r.left > marquee.right ||
+          r.bottom < marquee.top || r.top > marquee.bottom
+        );
+      };
+      svg.querySelectorAll('g.entity').forEach((g) => {
+        if (hit(g)) select(g, { add: true });
+      });
+      svg.querySelectorAll('g.link').forEach((g) => {
+        const path = g.querySelector('path:not(.pex-edge-hit)');
+        if (path && hit(path)) select(g, { add: true });
+      });
+      // Edge labels (g.link text) and standalone selectable text both
+      // participate. We rely on .pex-selectable as the marker for standalone
+      // text; edge labels are detected via the g.link ancestor.
+      svg.querySelectorAll('text').forEach((textEl) => {
+        const isEdgeLabel = !!textEl.closest('g.link');
+        const isStandaloneSelectable = textEl.classList.contains('pex-selectable');
+        if (!isEdgeLabel && !isStandaloneSelectable) return;
+        if (hit(textEl)) select(textEl, { add: true });
+      });
+    }
+    function onSvgPointerDown(e) {
+      if (e.button !== 0) return; // left button only
+      if (state.marquee) return;  // already in progress (shouldn't happen)
+      const t = e.target;
+      // Skip when pressing on anything that has its own pointerdown semantics:
+      // node drag, edge click, text label drag/select, curve handles/anchors.
+      if (t.closest && t.closest(
+        'g.entity, g.link, text, .pex-handle, .pex-anchor, ' +
+        'g.participant-head, g.participant-tail, g.participant-lifeline, g.message'
+      )) return;
+      startMarquee(e);
+    }
+    svg.addEventListener('pointerdown', onSvgPointerDown);
 
     // Reconcile saved meta keys with the current SVG's entity qnames before
     // wiring transforms. If the user renamed an entity in source, our saved
@@ -1481,7 +1790,9 @@
     svg.querySelectorAll('g.entity').forEach((g) => {
       const d = state.layout.nodes[entityQname(g)];
       if (d) g.setAttribute('transform', `translate(${d.dx}, ${d.dy})`);
-      const fnDown = (e) => startDrag(e, g);
+      // stopPropagation: entities nest in composite states; grabbing a child
+      // must not also start a drag on its parent.
+      const fnDown = (e) => { e.stopPropagation(); startDrag(e, g); };
       // pointerdown handles selection (in startDrag); click only stops the
       // event from reaching svg's onSvgClick which would clear selection.
       // (Doing selection on click too would double-toggle for Shift+click.)
@@ -1490,49 +1801,83 @@
       g.addEventListener('click', fnClick);
       entityHandlers.push({ g, fnDown, fnClick });
     });
+    const containerHandlers = [];
+    svg.querySelectorAll('g.cluster').forEach((g) => {
+      const fnDown = (e) => startContainerDrag(e, g);
+      g.addEventListener('pointerdown', fnDown);
+      containerHandlers.push({ g, fnDown });
+    });
     svg.querySelectorAll('g.link').forEach((linkG) => {
-      const fnClick = (e) => { e.stopPropagation(); selectEdge(linkG); };
+      const fnClick = (e) => {
+        e.stopPropagation();
+        select(linkG, { toggle: !!e.shiftKey });
+      };
       linkG.addEventListener('click', fnClick);
       linkHandlers.push({ g: linkG, fnClick });
 
-      // Per-text drag — only engages with Ctrl/Cmd held, otherwise the event
-      // bubbles up to the link's click handler and selects the whole edge.
+      // Edge label gesture: pointerdown opens a "maybe drag" state. If the
+      // pointer moves past TEXT_DRAG_THRESHOLD before pointerup, the label
+      // moves; otherwise the gesture falls through to a plain click which
+      // selects the label. Shift+click skips drag entirely so users can
+      // extend a multi-selection without nudging the label.
       linkG.querySelectorAll('text').forEach((textEl, tIdx) => {
         const fnDown = (e) => {
-          if (!(e.ctrlKey || e.metaKey)) return;
+          if (e.button !== 0) return;
+          if (e.shiftKey) return; // Shift+click is select-only
           e.preventDefault();
           e.stopPropagation();
           startTextDrag(e, linkG, textEl, tIdx);
         };
-        // After Ctrl-drag, the resulting click would still bubble to linkG
-        // and trigger edge selection. Swallow it so the gesture is purely
-        // "move this label" with no selection side-effect.
         const fnTextClick = (e) => {
-          if (e.ctrlKey || e.metaKey) e.stopPropagation();
-        };
-        // On macOS, Ctrl+click is the secondary-click gesture and fires the
-        // OS context menu, which would preempt our drag. Suppress it on edge
-        // labels — there's no useful default action for right-clicking a
-        // label in this editor anyway. Mac users can also use Cmd+drag,
-        // which doesn't trigger contextmenu at all.
-        const fnContextMenu = (e) => {
-          if (e.ctrlKey || e.metaKey) e.preventDefault();
+          // Always stop the click from bubbling to the link's edge-select
+          // handler. If we already swallowed it (after a real drag), this
+          // path won't run. Otherwise a plain click reaches here → select.
+          e.stopPropagation();
+          select(textEl, { toggle: !!e.shiftKey });
         };
         textEl.addEventListener('pointerdown', fnDown);
         textEl.addEventListener('click', fnTextClick);
-        textEl.addEventListener('contextmenu', fnContextMenu);
-        textHandlers.push({ textEl, fnDown, fnTextClick, fnContextMenu });
+        textHandlers.push({ textEl, fnDown, fnTextClick });
       });
+    });
+
+    // Standalone text — diagram titles, sequence note text, free-floating
+    // labels not living inside a draggable container. Make them selectable
+    // so users can highlight them with the same gestures as nodes/edges
+    // (click / Shift+click / marquee).
+    // Skip text inside g.entity / g.participant-* / g.message — those belong
+    // to the parent and clicks there should drive the parent's behavior.
+    // Text inside g.link is handled in the loop above (edge label).
+    const DRAGGABLE_TEXT_PARENTS = 'g.entity, g.link, g.participant-head, g.participant-tail, g.participant-lifeline, g.message';
+    svg.querySelectorAll('text').forEach((textEl) => {
+      if (textEl.closest(DRAGGABLE_TEXT_PARENTS)) return;
+      textEl.classList.add('pex-selectable');
+      const fnTextClick = (e) => {
+        e.stopPropagation();
+        select(textEl, { toggle: !!e.shiftKey });
+      };
+      textEl.addEventListener('click', fnTextClick);
+      textHandlers.push({ textEl, fnTextClick });
     });
     svg.addEventListener('click', onSvgClick);
 
-    // Esc clears any current selection. Listener is on the document so it
-    // works regardless of focus (the SVG itself rarely takes focus).
+    // Esc cancels an in-progress marquee, otherwise clears any current
+    // selection. Listener is on the document so it works regardless of focus
+    // (the SVG itself rarely takes focus).
     const onKeyDown = (e) => {
       if (e.key !== 'Escape') return;
-      if (!state.selectedSet.size && !state.selectedEdge) return;
-      selectNode(null);
-      selectEdge(null);
+      if (state.marquee) {
+        const m = state.marquee;
+        m.rect.remove();
+        svg.removeEventListener('pointermove', onMarqueeMove);
+        svg.removeEventListener('pointerup', endMarquee);
+        svg.removeEventListener('pointercancel', endMarquee);
+        try { svg.releasePointerCapture(m.pointerId); } catch {}
+        state.marquee = null;
+        return;
+      }
+      if (!state.selectedSet.size) return;
+      select(null);
     };
     doc.addEventListener('keydown', onKeyDown);
 
@@ -1544,7 +1889,7 @@
     // ordering (e.g. async DOM mutations from the markdown preview host)
     // gets the handle layer re-promoted to the top of the SVG.
     const onReposition = () => {
-      if (!state.selectedEdge) return;
+      if (!singleSelectedEdge()) return;
       showEdgeToolbar();
       renderHandles();
     };
@@ -1622,14 +1967,25 @@
           g.removeEventListener('pointerdown', fnDown);
           g.removeEventListener('click', fnClick);
         });
+        containerHandlers.forEach(({ g, fnDown }) => g.removeEventListener('pointerdown', fnDown));
         linkHandlers.forEach(({ g, fnClick }) => g.removeEventListener('click', fnClick));
         textHandlers.forEach(({ textEl, fnDown, fnTextClick, fnContextMenu }) => {
-          textEl.removeEventListener('pointerdown', fnDown);
-          textEl.removeEventListener('click', fnTextClick);
-          textEl.removeEventListener('contextmenu', fnContextMenu);
+          if (fnDown) textEl.removeEventListener('pointerdown', fnDown);
+          if (fnTextClick) textEl.removeEventListener('click', fnTextClick);
+          if (fnContextMenu) textEl.removeEventListener('contextmenu', fnContextMenu);
           textEl.classList.remove('pex-text-dragging');
+          textEl.classList.remove('pex-text-selected');
+          textEl.classList.remove('pex-selectable');
         });
         svg.removeEventListener('click', onSvgClick);
+        svg.removeEventListener('pointerdown', onSvgPointerDown);
+        if (state.marquee) {
+          state.marquee.rect.remove();
+          svg.removeEventListener('pointermove', onMarqueeMove);
+          svg.removeEventListener('pointerup', endMarquee);
+          svg.removeEventListener('pointercancel', endMarquee);
+          state.marquee = null;
+        }
         doc.removeEventListener('keydown', onKeyDown);
         win.removeEventListener('scroll', onReposition, true);
         win.removeEventListener('resize', onReposition);
@@ -1638,8 +1994,7 @@
         svg.querySelectorAll('path.pex-edge-hit').forEach((p) => p.remove());
         const layer = svg.querySelector('g.pex-handle-layer');
         if (layer) layer.remove();
-        for (const el of state.selectedSet) el.classList.remove('pex-selected');
-        if (state.selectedEdge) state.selectedEdge.classList.remove('pex-edge-selected');
+        for (const el of state.selectedSet) removeSelectionClass(el);
         tb.remove();
         if (dirtyBadgeEl) dirtyBadgeEl.remove();
         if (draftPromptEl) draftPromptEl.remove();
@@ -1648,5 +2003,265 @@
     };
   }
 
-  return { activate, normalizeLayout };
+  // ---- Wheel zoom (static view + edit mode) ---------------------------------
+  // Zooms the diagram inside `container` with the mouse wheel, keeping the
+  // point under the cursor fixed. Works on whatever <svg> the container holds
+  // at wheel time, so hosts that re-render (innerHTML) need no re-wiring: a new
+  // <svg> simply starts back at the host's own "fit" sizing.
+  //
+  // Zoom is expressed as a constant px-per-SVG-unit scale applied through the
+  // svg's inline CSS width. The inline editor's adjustViewBox / fitViewBox
+  // rewrite viewBox + width and strip inline width while editing; a
+  // MutationObserver re-applies the scale right after (same task, before
+  // paint), so zoom survives drags and the editor's frozen-CTM drag math stays
+  // valid. Zoomed content scrolls inside a viewport: `opts.scroller` if the
+  // host already has a scrolling pane, otherwise a wrapper div around the svg
+  // whose height is locked at the pre-zoom height (user-resizable).
+  //
+  // opts:
+  //   requireModifier (default true) — only zoom on Ctrl/⌘ + wheel (and
+  //     trackpad pinch, which browsers report as ctrl+wheel), so plain wheel
+  //     keeps scrolling the document. Pass false in a dedicated preview pane.
+  //   scroller   — element that already scrolls (overflow:auto) around the svg.
+  //   badgeHost  — where the "150% ⟲" reset badge goes (default: container).
+  //   min / max  — zoom bounds relative to the initial fit (default 0.2 / 8).
+  //
+  // Drag-to-pan, whenever the viewport actually has something to scroll:
+  //   view mode  — left-button drag anywhere on the diagram
+  //   edit mode  — (container has .pex-inline-host, i.e. PexInline.activate is
+  //                live; left drag there moves nodes / draws a marquee)
+  //                middle-button drag, or Space + left drag
+  // A press without movement (< 4px) is left alone, so clicks still work.
+  // Returns { reset(), destroy(), getZoom() }.
+  function enableZoom(container, opts) {
+    if (!container) throw new Error('PexInline.enableZoom: container required');
+    opts = opts || {};
+    const doc = container.ownerDocument || document;
+    const win = doc.defaultView || window;
+    ensureStylesInjected(doc);
+    const requireModifier = opts.requireModifier !== false;
+    const minZ = typeof opts.min === 'number' ? opts.min : 0.2;
+    const maxZ = typeof opts.max === 'number' ? opts.max : 8;
+    const badgeHost = opts.badgeHost || container;
+
+    let svg = null;        // svg currently under zoom control
+    let scale = null;      // px per SVG unit; null = host's default sizing
+    let baseScale = null;  // scale at first zoom (= 100%)
+    let observer = null;
+    let wrapper = null;    // viewport we created (when no opts.scroller)
+    let badge = null;
+
+    function unitWidth(el) {
+      const vb = el.viewBox && el.viewBox.baseVal;
+      if (vb && vb.width > 0) return vb.width;
+      const w = parseFloat(el.getAttribute('width'));
+      return w > 0 ? w : 0;
+    }
+    function apply() {
+      if (!svg || scale == null) return;
+      const want = unitWidth(svg) * scale;
+      if (!(want > 0)) return;
+      if (Math.abs((parseFloat(svg.style.width) || 0) - want) > 0.01) svg.style.width = want + 'px';
+      if (svg.style.maxWidth !== 'none') svg.style.maxWidth = 'none';
+      if (svg.style.height !== 'auto') svg.style.height = 'auto';
+    }
+    function release() {
+      if (observer) { observer.disconnect(); observer = null; }
+      if (svg && svg.isConnected) {
+        svg.style.removeProperty('width');
+        svg.style.removeProperty('max-width');
+        svg.style.removeProperty('height');
+        if (!svg.getAttribute('style')) svg.removeAttribute('style');
+      }
+      if (wrapper) {
+        if (wrapper.isConnected && svg && svg.parentNode === wrapper) wrapper.replaceWith(svg);
+        else wrapper.remove();
+        wrapper = null;
+      }
+      if (badge) { badge.remove(); badge = null; }
+      if (opts.scroller) opts.scroller.classList.remove('pex-pannable');
+      scale = null; baseScale = null;
+    }
+    function track(el) {
+      if (el === svg) return;
+      release();
+      svg = el;
+    }
+    function scroller() {
+      if (opts.scroller) return opts.scroller;
+      if (!wrapper) {
+        const h = svg.getBoundingClientRect().height;
+        wrapper = doc.createElement('div');
+        wrapper.className = 'pex-zoom-viewport';
+        wrapper.style.height = Math.max(120, Math.round(h)) + 'px';
+        svg.parentNode.insertBefore(wrapper, svg);
+        wrapper.appendChild(svg);
+      }
+      return wrapper;
+    }
+    function updateBadge() {
+      if (scale == null) return;
+      if (!badge || !badge.isConnected) {
+        if (win.getComputedStyle(badgeHost).position === 'static') badgeHost.style.position = 'relative';
+        badge = doc.createElement('button');
+        badge.type = 'button';
+        badge.className = 'pex-zoom-badge';
+        badge.title = '클릭: 원래 크기로 (' + (requireModifier ? 'Ctrl/⌘ + ' : '') + '휠: 확대/축소, 드래그: 이동 — 편집 중엔 가운데 버튼 / Space + 드래그)';
+        badge.addEventListener('pointerdown', (e) => e.stopPropagation());
+        badge.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); reset(); });
+        badgeHost.appendChild(badge);
+      }
+      badge.textContent = Math.round((scale / baseScale) * 100) + '% ⟲';
+    }
+    function onWheel(e) {
+      if (requireModifier && !(e.ctrlKey || e.metaKey)) return;
+      const el = container.querySelector('svg');
+      if (!el || !el.isConnected) return;
+      const uw = unitWidth(el);
+      if (!(uw > 0)) return;
+      e.preventDefault();
+      track(el);
+      const rect = svg.getBoundingClientRect();
+      if (!(rect.width > 0)) return;
+      const cur = rect.width / uw;
+      if (baseScale == null) baseScale = cur;
+      const dy = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1);
+      const next = Math.min(baseScale * maxZ, Math.max(baseScale * minZ, cur * Math.exp(-dy * 0.002)));
+      if (Math.abs(next - cur) < 1e-6) return;
+      const sc = scroller();
+      // Pointer position within the svg, measured after wrapping (wrapping
+      // must not move the svg, but measure again to be safe).
+      const r0 = svg.getBoundingClientRect();
+      const fx = e.clientX - r0.left, fy = e.clientY - r0.top;
+      scale = next;
+      if (!observer) {
+        observer = new win.MutationObserver(apply);
+        observer.observe(svg, { attributes: true, attributeFilter: ['style', 'width', 'height', 'viewBox'] });
+      }
+      apply();
+      const r1 = svg.getBoundingClientRect();
+      const k = next / cur;
+      sc.scrollLeft += (r1.left + fx * k) - e.clientX;
+      sc.scrollTop += (r1.top + fy * k) - e.clientY;
+      updateBadge();
+      refreshPannable();
+    }
+    function reset() { release(); svg = null; }
+
+    // ---- Drag-to-pan --------------------------------------------------------
+    const PAN_THRESHOLD = 4;
+    let pan = null;
+    let spaceDown = false;
+    let hovering = false;
+    function activeScroller() {
+      const sc = opts.scroller || wrapper;
+      if (!sc || !sc.isConnected) return null;
+      if (sc.scrollWidth <= sc.clientWidth + 1 && sc.scrollHeight <= sc.clientHeight + 1) return null;
+      return sc;
+    }
+    function refreshPannable() {
+      const sc = opts.scroller || wrapper;
+      if (sc) sc.classList.toggle('pex-pannable', !!activeScroller());
+    }
+    function isEditing() { return container.classList.contains('pex-inline-host'); }
+    function onPointerDown(e) {
+      if (pan) return;
+      const editing = isEditing();
+      const middle = e.button === 1;
+      const left = e.button === 0 && (!editing || spaceDown);
+      if (!middle && !left) return;
+      const t = e.target;
+      if (t && t.closest && t.closest('a, button, input, textarea, select, .pex-edge-toolbar, .pex-zoom-badge')) return;
+      const sc = activeScroller();
+      if (!sc || !sc.contains(t)) return;
+      // In edit mode (middle / Space+drag) we own the gesture outright: stop
+      // it in the capture phase so the editor never starts a node drag or
+      // marquee. In view mode a plain left press may still turn into a click,
+      // so only claim it once it moves past the threshold.
+      const own = middle || editing;
+      if (own) { e.preventDefault(); e.stopPropagation(); }
+      pan = { id: e.pointerId, x: e.clientX, y: e.clientY, sl: sc.scrollLeft, st: sc.scrollTop, sc, moved: own };
+      if (own) sc.classList.add('pex-panning');
+      doc.addEventListener('pointermove', onPanMove, true);
+      doc.addEventListener('pointerup', onPanEnd, true);
+      doc.addEventListener('pointercancel', onPanEnd, true);
+    }
+    // Middle button: suppress autoscroll. Left in view mode: suppress text
+    // selection so the drag reads as a pan, not a highlight.
+    function onMouseDown(e) { if (pan) e.preventDefault(); }
+    function onPanMove(e) {
+      if (!pan || e.pointerId !== pan.id) return;
+      const dx = e.clientX - pan.x, dy = e.clientY - pan.y;
+      if (!pan.moved) {
+        if (Math.abs(dx) < PAN_THRESHOLD && Math.abs(dy) < PAN_THRESHOLD) return;
+        pan.moved = true;
+        pan.sc.classList.add('pex-panning');
+      }
+      e.preventDefault();
+      pan.sc.scrollLeft = pan.sl - dx;
+      pan.sc.scrollTop = pan.st - dy;
+    }
+    function onPanEnd(e) {
+      if (!pan || e.pointerId !== pan.id) return;
+      const moved = pan.moved;
+      pan.sc.classList.remove('pex-panning');
+      pan = null;
+      doc.removeEventListener('pointermove', onPanMove, true);
+      doc.removeEventListener('pointerup', onPanEnd, true);
+      doc.removeEventListener('pointercancel', onPanEnd, true);
+      if (moved) {
+        // Swallow the click that follows a pan so it doesn't select / toggle.
+        const swallow = (ev) => { ev.preventDefault(); ev.stopPropagation(); };
+        win.addEventListener('click', swallow, { capture: true, once: true });
+        win.setTimeout(() => win.removeEventListener('click', swallow, true), 0);
+      }
+    }
+    function onAuxClick(e) { if (e.button === 1 && activeScroller()) e.preventDefault(); }
+    function isTyping() {
+      const a = doc.activeElement;
+      return !!a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+    }
+    function onKeyDown(e) {
+      if (e.code !== 'Space' && e.key !== ' ') return;
+      if (!hovering || isTyping() || !isEditing() || !activeScroller()) return;
+      e.preventDefault(); // don't scroll the page while holding Space to pan
+      if (!spaceDown) { spaceDown = true; container.classList.add('pex-space-pan'); }
+    }
+    function onKeyUp(e) {
+      if (e.code !== 'Space' && e.key !== ' ') return;
+      spaceDown = false;
+      container.classList.remove('pex-space-pan');
+    }
+    function onEnter() { hovering = true; refreshPannable(); }
+    function onLeave() { hovering = false; }
+    function onBlur() { onKeyUp({ code: 'Space' }); }
+
+    container.addEventListener('wheel', onWheel, { passive: false });
+    container.addEventListener('pointerdown', onPointerDown, true);
+    container.addEventListener('mousedown', onMouseDown, true);
+    container.addEventListener('auxclick', onAuxClick, true);
+    container.addEventListener('pointerenter', onEnter);
+    container.addEventListener('pointerleave', onLeave);
+    doc.addEventListener('keydown', onKeyDown, true);
+    doc.addEventListener('keyup', onKeyUp, true);
+    win.addEventListener('blur', onBlur);
+    return {
+      reset,
+      getZoom() { return scale == null ? 1 : scale / baseScale; },
+      destroy() {
+        container.removeEventListener('wheel', onWheel);
+        container.removeEventListener('pointerdown', onPointerDown, true);
+        container.removeEventListener('mousedown', onMouseDown, true);
+        container.removeEventListener('auxclick', onAuxClick, true);
+        container.removeEventListener('pointerenter', onEnter);
+        container.removeEventListener('pointerleave', onLeave);
+        doc.removeEventListener('keydown', onKeyDown, true);
+        doc.removeEventListener('keyup', onKeyUp, true);
+        win.removeEventListener('blur', onBlur);
+        reset();
+      },
+    };
+  }
+
+  return { activate, normalizeLayout, fitViewBox, enableZoom };
 });

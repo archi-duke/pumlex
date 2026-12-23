@@ -57,7 +57,8 @@
   <h1>호스트 통합 데모 — 인라인 편집</h1>
   <p class="sub">
     ✎ 편집 = 다이어그램 위에서 직접 편집 (핸들 오버레이 → 드래그 → ✓ 완료) ·
-    ↗ 새 창 = 풀 에디터를 별도 창으로 (좌측 소스 패널 포함, postMessage로 회신).
+    ↗ 새 창 = 풀 에디터를 별도 창으로 (좌측 소스 패널 포함, postMessage로 회신) ·
+    Ctrl/⌘ + 휠 = 다이어그램 확대/축소 (좌하단 배지 클릭 시 원래 크기), 확대 후 드래그 = 화면 이동 (편집 중엔 가운데 버튼 / Space + 드래그).
   </p>
 
   <div class="host-bar">
@@ -282,6 +283,9 @@ function stopEditing(idx, commit) {
     toast(`블록 ${idx + 1} 갱신`);
   }
 }
+
+// Ctrl/⌘ + wheel zooms each rendered diagram (survives re-render + editing).
+document.querySelectorAll('.pex-render').forEach((el) => PexInline.enableZoom(el));
 
 document.querySelectorAll('.pex-edit-btn').forEach((b) => {
   b.onclick = () => startEditing(parseInt(b.dataset.idx, 10));

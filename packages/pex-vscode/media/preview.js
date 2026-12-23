@@ -41,6 +41,21 @@
     else svg.removeAttribute('style');
   }
 
+  // Ctrl/⌘ + wheel (or pinch) zooms the diagram; plain wheel keeps scrolling
+  // the preview. VS Code injects previewScripts as `<script async>`, so this
+  // file can run before pex-inline.js has defined PexInline: in that case wait
+  // for window `load` (fires only after every async script has executed).
+  function attachZoom(blockEl) {
+    const go = () => {
+      if (typeof PexInline === 'undefined' || !PexInline.enableZoom) return;
+      if (!blockEl.isConnected || blockEl.dataset.pumlexZoom) return;
+      blockEl.dataset.pumlexZoom = '1';
+      PexInline.enableZoom(blockEl);
+    };
+    if (typeof PexInline !== 'undefined' || document.readyState === 'complete') go();
+    else window.addEventListener('load', go, { once: true });
+  }
+
   // Decorate a `.pumlex-block` so the user can hover-trigger inline editing.
   function decorateBlock(blockEl) {
     if (blockEl.dataset.pumlexDecorated) return;
@@ -49,6 +64,7 @@
     if (!svg) return;
     normalizeSvg(svg);
     blockEl.dataset.pumlexDecorated = '1';
+    attachZoom(blockEl);
 
     const blockIndex = parseInt(blockEl.dataset.blockIndex || '0', 10);
     const initialSource = decodeURIComponent(blockEl.dataset.blockSourceEncoded || '');

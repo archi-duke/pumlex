@@ -57,7 +57,8 @@
   <h1>호스트 통합 데모 — 인라인 편집</h1>
   <p class="sub">
     ✎ 편집 = 다이어그램 위에서 직접 편집 (핸들 오버레이 → 드래그 → ✓ 완료) ·
-    ↗ 새 창 = 풀 에디터를 별도 창으로 (좌측 소스 패널 포함, postMessage로 회신).
+    ↗ 새 창 = 풀 에디터를 별도 창으로 (좌측 소스 패널 포함, postMessage로 회신) ·
+    Ctrl/⌘ + 휠 = 다이어그램 확대/축소 (좌하단 배지 클릭 시 원래 크기), 확대 후 드래그 = 화면 이동 (편집 중엔 가운데 버튼 / Space + 드래그).
   </p>
 
   <div id="setupBanner" style="display:none; margin: 12px 0; padding: 10px 14px; background: #fff7ed; border: 1px solid #fdba74; border-radius: 4px; font-size: 13px;">
@@ -109,6 +110,16 @@
     <div class="pex-toolbar">
       <button class="pex-popup-btn" data-idx="2" title="풀 에디터를 새 창으로 띄움">↗ 새 창</button>
       <button class="pex-edit-btn"  data-idx="2">✎ 편집</button>
+    </div>
+    <div class="pex-render"><div class="pex-loading">렌더링 중…</div></div>
+  </div>
+
+  <p>프레임 안의 컴포넌트 (E-0.1): ✎ 편집 후 컴포넌트를 드래그하면 안쪽 <code>Data</code> 프레임과 바깥 <code>Order Platform</code> 프레임이 함께 늘어나고 줄어듭니다.</p>
+
+  <div class="pex-block" data-source-id="3">
+    <div class="pex-toolbar">
+      <button class="pex-popup-btn" data-idx="3" title="풀 에디터를 새 창으로 띄움">↗ 새 창</button>
+      <button class="pex-edit-btn"  data-idx="3">✎ 편집</button>
     </div>
     <div class="pex-render"><div class="pex-loading">렌더링 중…</div></div>
   </div>
@@ -192,6 +203,21 @@ deactivate Web
 '   }
 ' }
 ' @endmeta`,
+  `@startuml
+frame "Order Platform" as Platform {
+  component "Web" as Web
+  component "API" as Api
+  component "Worker" as Worker
+  frame "Data" as Data {
+    component "Cache" as Cache
+    component "Store" as Store
+  }
+}
+Web --> Api
+Api --> Worker
+Api --> Cache
+Worker --> Store
+@enduml`,
 ];
 
 // Track per-block editing session
@@ -281,6 +307,9 @@ function stopEditing(idx, commit) {
     toast(`블록 ${idx + 1} 갱신`);
   }
 }
+
+// Ctrl/⌘ + wheel zooms each rendered diagram (survives re-render + editing).
+document.querySelectorAll('.pex-render').forEach((el) => PexInline.enableZoom(el));
 
 document.querySelectorAll('.pex-edit-btn').forEach((b) => {
   b.onclick = () => startEditing(parseInt(b.dataset.idx, 10));
